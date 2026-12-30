@@ -34,3 +34,5 @@ Expected: 2 added paths, 1 removed path, 1 type change (exit 1). For installatio
 
 ### Scope
 This is a local defensive configuration-review utility, not a vulnerability scanner, credential reader, or compliance certification tool.
+
+Maintained by [Ayamil Defense](https://ayamilcoders.com/ayamil-defense), the defensive engineering initiative of Ayamil Coders.
