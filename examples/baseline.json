@@ -1,0 +1,1 @@
+{"service":{"enabled":true,"timeout":30,"retry":{"limit":3}},"features":["search"],"legacy":null}

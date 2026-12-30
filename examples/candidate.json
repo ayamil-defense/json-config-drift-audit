@@ -1,0 +1,1 @@
+{"service":{"enabled":true,"timeout":"30s","retry":{"limit":5}},"features":["search","export"],"logging":{"level":"info"}}

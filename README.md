@@ -1,2 +1,36 @@
-# json-config-drift-audit
-Offline JSON configuration structure and type drift audit with value-free reports and deterministic local CI checks.
+# JSON Config Drift Audit
+
+Offline, dependency-free structural audit for two authorized local UTF-8 JSON configuration files. Python 3.11+. Version 0.1.0.
+
+## Quick start
+
+```sh
+python3 json_config_drift.py baseline.json candidate.json --json
+python3 json_config_drift.py baseline.json candidate.json --show-paths
+python3 -m unittest -v
+```
+
+Windows PowerShell: use `py -3` in place of `python3`. Inspect path-bearing reports before sharing: object key names can contain private information. Counts only is the default. Scalar values and raw parser errors are never emitted. Do not pass secrets or confidential names as file arguments.
+
+## Semantics
+
+| Exit | Result |
+| --- | --- |
+| 0 | Same structure and JSON types |
+| 1 | Added, removed, or type-changed path |
+| 2 | Invalid input or CLI usage |
+
+Object keys are sorted deterministically; arrays compare by index, not identity, so insertions may shift comparisons. JSON numbers share one type. Missing keys differ from nulls. A missing or type-replaced subtree produces one record at its boundary; descendants are not double-counted. Paths use JSON Pointer escaping. JSON output has schema version 1. No scans, network, value comparison, policy compliance or schema validation.
+
+Duplicate keys (including escaped equivalents), malformed UTF-8, nonstandard numeric constants and non-object top levels are rejected. Per input: 1 MiB, 25,000 nodes, depth 64; keys max 256 Unicode code points. Intended for ordinary, trusted local paths. The tool does not establish a security boundary against hostile concurrent filesystem changes.
+
+## Start with the synthetic examples
+
+```sh
+python3 json_config_drift.py examples/baseline.json examples/candidate.json --json
+```
+
+Expected: 2 added paths, 1 removed path, 1 type change (exit 1). For installation, Windows commands, output interpretation and operational limits, read the [operator guide](docs/usage.md).
+
+### Scope
+This is a local defensive configuration-review utility, not a vulnerability scanner, credential reader, or compliance certification tool.
