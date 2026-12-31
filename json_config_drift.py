@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_BYTES = 1024 * 1024
 MAX_DEPTH = 64
 MAX_NODES = 25000
@@ -65,18 +65,60 @@ def parse(raw):
     return root
 
 
+def _regular(info):
+    return stat.S_ISREG(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _signature(info):
+    # Windows path/handle metadata can differ in st_ctime; use stable size/mtime.
+    basic = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return basic if os.name == "nt" else (*basic, info.st_ctime_ns)
+
+
 def read(path):
+    raw = os.fspath(path)
+    if raw.startswith(("//", "\\")) or "://" in raw:
+        raise Invalid("expected a local file")
+    target = Path(path)
+    if os.name == "nt" and target.drive and not target.is_absolute():
+        raise Invalid("expected a local file")
+    target = target.absolute()
+    if ".." in target.parts:
+        raise Invalid("parent path components are not supported")
+    fd = None
     try:
-        if not stat.S_ISREG(Path(path).stat().st_mode):
+        # Do not follow symlinks or Windows reparse points in the selected path.
+        for entry in reversed([target, *target.parents]):
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                raise Invalid("linked path is not supported")
+        before = target.lstat()
+        if not _regular(before):
             raise Invalid("expected a regular file")
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
-                     | getattr(os, "O_NONBLOCK", 0))
+        if before.st_size > MAX_BYTES:
+            raise Invalid("input exceeds byte limit")
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise Invalid("expected a regular file")
-            return parse(fh.read(MAX_BYTES + 1))
-    except OSError:
+            fd = None
+            opened = os.fstat(fh.fileno())
+            if not _regular(opened) or _signature(before) != _signature(opened):
+                raise Invalid("input changed before reading")
+            data = fh.read(MAX_BYTES + 1)
+            after = os.fstat(fh.fileno())
+        final = target.lstat()
+        if not _regular(final) or _signature(opened) != _signature(after) or _signature(after) != _signature(final) or len(data) != opened.st_size:
+            raise Invalid("input changed while reading")
+        return parse(data)
+    except (OSError, ValueError) as ex:
+        if isinstance(ex, Invalid):
+            raise
         raise Invalid("could not read input") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def kind(value):
@@ -88,13 +130,15 @@ def pointer(parts):
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
 
 
-def compare(before, after, counts_only=False):
+def compare(before, after, counts_only=False, path_limit=1000):
+    if type(path_limit) is not int or not 1 <= path_limit <= MAX_NODES:
+        raise ValueError("invalid path limit")
     counts = {"added": 0, "removed": 0, "type_changed": 0}
     entries = []
 
     def record(change, path, old, new):
         counts[change] += 1
-        if not counts_only:
+        if not counts_only and len(entries) < path_limit:
             entries.append({"change": change, "path": pointer(path),
                             "before": old, "after": new})
 
@@ -125,17 +169,27 @@ def compare(before, after, counts_only=False):
     report = {"schema_version": 1, "counts": counts}
     if not counts_only:
         report["changes"] = entries
+        omitted = sum(counts.values()) - len(entries)
+        if omitted:
+            report["omitted_changes"] = omitted
     return report
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(description=__doc__)
+    class QuietParser(argparse.ArgumentParser):
+        def error(self, message):
+            self.exit(2, "error: invalid arguments; use --help\n")
+    cli = QuietParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--version", action="version", version=VERSION)
     cli.add_argument("--show-paths", action="store_true", help="include keys; only for non-sensitive key names")
+    cli.add_argument("--path-limit", type=int, help="max path rows (1–25000), default 1000 with --show-paths")
     cli.add_argument("--json", action="store_true", help="emit a machine-readable report")
     cli.add_argument("baseline")
     cli.add_argument("candidate")
     args = cli.parse_args(argv)
+    if args.path_limit is not None and (not 1 <= args.path_limit <= MAX_NODES or not args.show_paths):
+        print("error: invalid path limit", file=sys.stderr)
+        return 2
     docs = []
     for label, path in (("baseline", args.baseline), ("candidate", args.candidate)):
         try:
@@ -143,7 +197,7 @@ def main(argv=None):
         except Invalid as error:
             print(f"Invalid {label}: {error}", file=sys.stderr)
             return 2
-    report = compare(*docs, counts_only=not args.show_paths)
+    report = compare(*docs, counts_only=not args.show_paths, path_limit=args.path_limit if args.path_limit is not None else 1000)
     if args.json:
         print(json.dumps(report, ensure_ascii=True, indent=2))
     else:
@@ -151,6 +205,8 @@ def main(argv=None):
         for row in report.get("changes", ()):
             print(f'{row["change"]}: {json.dumps(row["path"], ensure_ascii=True)}'
                   f' ({row["before"] or "-"} -> {row["after"] or "-"})')
+        if report.get("omitted_changes"):
+            print(f'Additional changes omitted: {report["omitted_changes"]}')
     return int(any(report["counts"].values()))
 
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0 · 2026-12-31
+- Refuse URL/network-like, linked/reparse-point, parent-traversal and special-file paths; verify input identity and stable metadata across the bounded read.
+- Bound requested path rows with a configurable limit; preserve full counts, exit codes and default privacy. Sanitize invalid argument diagnostics. Add synthetic tests.
+
 ## 0.1.0
 - Offline UTF-8 JSON structural drift and type comparison.
 - Duplicate/nonstandard input rejection and bounded resource use.

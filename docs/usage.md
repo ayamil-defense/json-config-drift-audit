@@ -32,3 +32,6 @@ PowerShell reads the exit code with `$LASTEXITCODE`; POSIX shells use `$?`.
 Only top-level JSON objects and regular local files. Each input is bounded to 1 MiB, 25,000 nodes, depth 64, and key length 256 code points. Strict UTF-8 and duplicate-key checks; no network, scans or value lookups. Arrays are positional. Changes replacing an entire branch count at the branch boundary. No schema validation or claim of compliance. Use trusted ordinary local paths; concurrent hostile filesystem modification is outside the threat model.
 
 Run `python3 -m unittest -v` (Windows: `py -3 -m unittest -v`). Test synthetic files only and use exit 1 as a meaningful drift gate, not an execution failure.
+
+## Bounded reviews and stable file reads
+`--show-paths --path-limit 10` emits at most ten deterministic path rows, with all change counts and the omitted count preserved. Default cap is 1000. Counts-only output remains the default and never emits path rows. Explicit local input paths must not traverse linked or reparse-point components or use parent traversal, network-like or URL-like paths; detected replacement/change fails closed. No new reads outside the selected path's metadata checks and explicit file contents. Not designed to resist a hostile process racing filesystem mutations.
