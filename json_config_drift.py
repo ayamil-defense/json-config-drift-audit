@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import sys
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_BYTES = 1024 * 1024
 MAX_DEPTH = 64
 MAX_NODES = 25000
@@ -130,43 +130,71 @@ def pointer(parts):
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
 
 
-def compare(before, after, counts_only=False, path_limit=1000):
+def node_count(value):
+    """Count nodes in a validated subtree without accessing scalar content."""
+    pending = [value]
+    count = 0
+    while pending:
+        item = pending.pop()
+        count += 1
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return count
+
+
+def compare(before, after, counts_only=False, path_limit=1000, structure_impact=False):
     if type(path_limit) is not int or not 1 <= path_limit <= MAX_NODES:
         raise ValueError("invalid path limit")
     counts = {"added": 0, "removed": 0, "type_changed": 0}
     entries = []
+    impact = {change: {"before_nodes": 0, "after_nodes": 0} for change in counts}
 
-    def record(change, path, old, new):
+    def record(change, path, old, new, *, old_present=True, new_present=True):
         counts[change] += 1
+        if structure_impact:
+            if old_present:
+                impact[change]["before_nodes"] += node_count(old)
+            if new_present:
+                impact[change]["after_nodes"] += node_count(new)
         if not counts_only and len(entries) < path_limit:
             entries.append({"change": change, "path": pointer(path),
-                            "before": old, "after": new})
+                            "before": kind(old) if old_present else None,
+                            "after": kind(new) if new_present else None})
 
     def walk(old, new, path):
         a, b = kind(old), kind(new)
         if a != b:
-            record("type_changed", path, a, b)
+            record("type_changed", path, old, new)
         elif a == "object":
             for key in sorted(old.keys() | new.keys()):
                 next_path = path + (key,)
                 if key not in old:
-                    record("added", next_path, None, kind(new[key]))
+                    record("added", next_path, None, new[key], old_present=False)
                 elif key not in new:
-                    record("removed", next_path, kind(old[key]), None)
+                    record("removed", next_path, old[key], None, new_present=False)
                 else:
                     walk(old[key], new[key], next_path)
         elif a == "array":
             for index in range(max(len(old), len(new))):
                 next_path = path + (str(index),)
                 if index >= len(old):
-                    record("added", next_path, None, kind(new[index]))
+                    record("added", next_path, None, new[index], old_present=False)
                 elif index >= len(new):
-                    record("removed", next_path, kind(old[index]), None)
+                    record("removed", next_path, old[index], None, new_present=False)
                 else:
                     walk(old[index], new[index], next_path)
 
     walk(before, after, ())
     report = {"schema_version": 1, "counts": counts}
+    if structure_impact:
+        # Changed boundaries are disjoint; affected descendants are not double-counted.
+        report["structure_impact"] = {
+            "by_change": impact,
+            "before_nodes": sum(row["before_nodes"] for row in impact.values()),
+            "after_nodes": sum(row["after_nodes"] for row in impact.values()),
+        }
     if not counts_only:
         report["changes"] = entries
         omitted = sum(counts.values()) - len(entries)
@@ -184,6 +212,8 @@ def main(argv=None):
     cli.add_argument("--show-paths", action="store_true", help="include keys; only for non-sensitive key names")
     cli.add_argument("--path-limit", type=int, help="max path rows (1–25000), default 1000 with --show-paths")
     cli.add_argument("--json", action="store_true", help="emit a machine-readable report")
+    cli.add_argument("--structure-impact", action="store_true",
+                     help="report aggregate node counts within affected subtrees; no names or values")
     cli.add_argument("baseline")
     cli.add_argument("candidate")
     args = cli.parse_args(argv)
@@ -197,7 +227,9 @@ def main(argv=None):
         except Invalid as error:
             print(f"Invalid {label}: {error}", file=sys.stderr)
             return 2
-    report = compare(*docs, counts_only=not args.show_paths, path_limit=args.path_limit if args.path_limit is not None else 1000)
+    report = compare(*docs, counts_only=not args.show_paths,
+                     path_limit=args.path_limit if args.path_limit is not None else 1000,
+                     structure_impact=args.structure_impact)
     if args.json:
         print(json.dumps(report, ensure_ascii=True, indent=2))
     else:
@@ -207,6 +239,13 @@ def main(argv=None):
                   f' ({row["before"] or "-"} -> {row["after"] or "-"})')
         if report.get("omitted_changes"):
             print(f'Additional changes omitted: {report["omitted_changes"]}')
+        if "structure_impact" in report:
+            impact = report["structure_impact"]
+            for change, row in impact["by_change"].items():
+                print(f"structure_impact_{change}_before_nodes={row['before_nodes']}, "
+                      f"after_nodes={row['after_nodes']}")
+            print(f"structure_impact_before_nodes={impact['before_nodes']}, "
+                  f"after_nodes={impact['after_nodes']}")
     return int(any(report["counts"].values()))
 
 

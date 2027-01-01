@@ -35,3 +35,7 @@ Run `python3 -m unittest -v` (Windows: `py -3 -m unittest -v`). Test synthetic f
 
 ## Bounded reviews and stable file reads
 `--show-paths --path-limit 10` emits at most ten deterministic path rows, with all change counts and the omitted count preserved. Default cap is 1000. Counts-only output remains the default and never emits path rows. Explicit local input paths must not traverse linked or reparse-point components or use parent traversal, network-like or URL-like paths; detected replacement/change fails closed. No new reads outside the selected path's metadata checks and explicit file contents. Not designed to resist a hostile process racing filesystem mutations.
+
+## Assess structural blast radius without paths
+
+`python3 json_config_drift.py baseline.json candidate.json --structure-impact --json` (Windows: `py -3`) adds node counts grouped by change category, with complete before/after totals independent of path display and truncation. An array, object or scalar is one node; keys are not nodes. Missing or replaced branches contribute their entire affected side; these boundaries are disjoint, so nested nodes are not counted twice on one side. Matching shapes produce zeros. Counts remain unchanged and values/keys remain suppressed unless paths have been explicitly requested. Use aggregate results to prioritize manual review, not as severity or compliance verdicts.

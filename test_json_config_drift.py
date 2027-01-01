@@ -37,6 +37,38 @@ class DriftTest(unittest.TestCase):
         self.assertIn("KEY_CANARY", out.getvalue())
         self.assertNotIn("VALUE_CANARY", out.getvalue())
 
+    def test_structure_impact_disjoint_boundaries_and_null(self):
+        before = b'{"same":{"value":"PRIVATE"},"gone":{"nested":[1,null]},"replace":[0,{}],"null":null}'
+        after = b'{"same":{"value":"NEW_PRIVATE"},"added":[1,{"nested":true}],"replace":{"x":0}}'
+        result = report(before, after, counts_only=True, structure_impact=True)
+        self.assertEqual(result["counts"], {"added":1,"removed":2,"type_changed":1})
+        self.assertEqual(result["structure_impact"], {
+            "by_change":{"added":{"before_nodes":0,"after_nodes":4},
+                         "removed":{"before_nodes":5,"after_nodes":0},
+                         "type_changed":{"before_nodes":3,"after_nodes":2}},
+            "before_nodes":8,"after_nodes":6})
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertNotIn("gone", str(result))
+        self.assertNotIn("structure_impact", report(before, after))
+
+    def test_structure_impact_independent_of_row_cap(self):
+        result = report(b'{}', b'{"a":[1,2],"b":null}', path_limit=1,
+                        structure_impact=True)
+        self.assertEqual(result["omitted_changes"], 1)
+        self.assertEqual(result["structure_impact"]["after_nodes"], 4)
+        self.assertEqual(result["structure_impact"]["before_nodes"], 0)
+
+    def test_structure_impact_cli_and_matching_exit(self):
+        for flags in (["--json"], []):
+            for a, b, code in ((b'{}', b'{"SECRET_KEY":["SECRET_VALUE"]}',1),
+                                (b'{"a":1}', b'{"a":2}',0)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), patch("json_config_drift.read",
+                        side_effect=[parse(a), parse(b)]):
+                    self.assertEqual(main(["--structure-impact",*flags,"left","right"]),code)
+                self.assertIn("structure_impact",out.getvalue())
+                self.assertNotIn("SECRET",out.getvalue())
+
     def test_strict_inputs(self):
         for raw in [b'{"x":1,"x":2}', br'{"a":1,"\u0061":2}', b'{"x":NaN}', b'{"x":Infinity}', b'["x"]', b'{"x":1} {}', b'{"x":"\xff"}', b'{"x": }']:
             with self.subTest(raw=raw), self.assertRaises(Invalid):
