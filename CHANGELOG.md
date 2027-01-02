@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 · 2027-01-02
+- Reject escaped unpaired Unicode surrogate code units in object keys and string values; preserve valid supplementary characters and count-only output.
+- Add optional whole-document structural inventory with before/after node type and container counts and maximum depth.
+- Add an explicit removals/type-changes gate while preserving complete drift counts, default exit semantics and schema version 1; invalid inputs never produce partial reports.
+- Add eight synthetic regression tests for Unicode, report conservation, privacy and CLI gate behavior.
+- Pin CI action references and run syntax/version verification.
+
 ## 0.3.0 · 2027-01-01
 - Add opt-in aggregate subtree node impact by change category, independent of path reporting; preserve shape-only privacy, original boundary counts and gate exit codes.
 

@@ -6,11 +6,13 @@ from pathlib import Path
 import stat
 import sys
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_BYTES = 1024 * 1024
 MAX_DEPTH = 64
 MAX_NODES = 25000
 MAX_KEY = 256
+NODE_KINDS = ("object", "array", "string", "number", "boolean", "null")
+GATES = ("any", "removals-or-type-changes")
 
 
 class Invalid(ValueError):
@@ -21,6 +23,12 @@ class Number:
     pass
 
 
+def validate_unicode(value):
+    """Reject escaped lone UTF-16 surrogate code units, not supplementary characters."""
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        raise Invalid("invalid Unicode scalar")
+
+
 def object_pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -28,6 +36,7 @@ def object_pairs(pairs):
             raise Invalid("duplicate key")
         if len(key) > MAX_KEY:
             raise Invalid("object key too long")
+        validate_unicode(key)
         result[key] = value
     return result
 
@@ -62,6 +71,8 @@ def parse(raw):
             stack.extend((depth + 1, child) for child in value.values())
         elif isinstance(value, list):
             stack.extend((depth + 1, child) for child in value)
+        elif isinstance(value, str):
+            validate_unicode(value)
     return root
 
 
@@ -144,9 +155,46 @@ def node_count(value):
     return count
 
 
-def compare(before, after, counts_only=False, path_limit=1000, structure_impact=False):
+def structure_profile(root):
+    """Inventory shape only: node types and container sizes, not values or names."""
+    by_type = dict.fromkeys(NODE_KINDS, 0)
+    depth_max = object_members = array_items = 0
+    stack = [(0, root)]
+    while stack:
+        depth, node = stack.pop()
+        depth_max = max(depth_max, depth)
+        node_kind = kind(node)
+        by_type[node_kind] += 1
+        if node_kind == "object":
+            object_members += len(node)
+            stack.extend((depth + 1, child) for child in node.values())
+        elif node_kind == "array":
+            array_items += len(node)
+            stack.extend((depth + 1, child) for child in node)
+    return {
+        "total_nodes": sum(by_type.values()),
+        "max_depth": depth_max,
+        "object_members": object_members,
+        "array_items": array_items,
+        "by_type": by_type,
+    }
+
+
+def gate_decision(counts, mode):
+    """Evaluate a stated structural-drift policy, never a safety judgement."""
+    if mode not in GATES:
+        raise ValueError("invalid comparison gate")
+    selected = ("added", "removed", "type_changed") if mode == "any" else ("removed", "type_changed")
+    count = sum(counts[change] for change in selected)
+    return {"mode": mode, "triggered": count > 0, "triggered_boundaries": count}
+
+
+def compare(before, after, counts_only=False, path_limit=1000, structure_impact=False,
+            include_profile=False, gate=None):
     if type(path_limit) is not int or not 1 <= path_limit <= MAX_NODES:
         raise ValueError("invalid path limit")
+    if gate is not None and gate not in GATES:
+        raise ValueError("invalid comparison gate")
     counts = {"added": 0, "removed": 0, "type_changed": 0}
     entries = []
     impact = {change: {"before_nodes": 0, "after_nodes": 0} for change in counts}
@@ -195,6 +243,13 @@ def compare(before, after, counts_only=False, path_limit=1000, structure_impact=
             "before_nodes": sum(row["before_nodes"] for row in impact.values()),
             "after_nodes": sum(row["after_nodes"] for row in impact.values()),
         }
+    if include_profile:
+        report["structure_profile"] = {
+            "before": structure_profile(before),
+            "after": structure_profile(after),
+        }
+    if gate is not None:
+        report["gate"] = gate_decision(counts, gate)
     if not counts_only:
         report["changes"] = entries
         omitted = sum(counts.values()) - len(entries)
@@ -214,6 +269,10 @@ def main(argv=None):
     cli.add_argument("--json", action="store_true", help="emit a machine-readable report")
     cli.add_argument("--structure-impact", action="store_true",
                      help="report aggregate node counts within affected subtrees; no names or values")
+    cli.add_argument("--structure-profile", action="store_true",
+                     help="inventory aggregate shape, node types and container size before and after")
+    cli.add_argument("--gate", choices=GATES,
+                     help="exit 1 on any drift (default), or only removal/type change; report all drift")
     cli.add_argument("baseline")
     cli.add_argument("candidate")
     args = cli.parse_args(argv)
@@ -229,7 +288,8 @@ def main(argv=None):
             return 2
     report = compare(*docs, counts_only=not args.show_paths,
                      path_limit=args.path_limit if args.path_limit is not None else 1000,
-                     structure_impact=args.structure_impact)
+                     structure_impact=args.structure_impact,
+                     include_profile=args.structure_profile, gate=args.gate)
     if args.json:
         print(json.dumps(report, ensure_ascii=True, indent=2))
     else:
@@ -246,7 +306,17 @@ def main(argv=None):
                       f"after_nodes={row['after_nodes']}")
             print(f"structure_impact_before_nodes={impact['before_nodes']}, "
                   f"after_nodes={impact['after_nodes']}")
-    return int(any(report["counts"].values()))
+        if "structure_profile" in report:
+            for side, profile in report["structure_profile"].items():
+                for field in ("total_nodes", "max_depth", "object_members", "array_items"):
+                    print(f"structure_profile_{side}_{field}={profile[field]}")
+                for node_type, count in profile["by_type"].items():
+                    print(f"structure_profile_{side}_{node_type}={count}")
+        if "gate" in report:
+            gate = report["gate"]
+            print(f"gate_mode={gate['mode']}, triggered={str(gate['triggered']).lower()}, "
+                  f"triggered_boundaries={gate['triggered_boundaries']}")
+    return int(report["gate"]["triggered"] if "gate" in report else any(report["counts"].values()))
 
 
 if __name__ == "__main__":

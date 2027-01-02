@@ -4,6 +4,9 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
+import json
+import subprocess
+import sys
 from json_config_drift import Invalid, parse, compare, main, read
 
 
@@ -12,6 +15,115 @@ def report(a, b, **kw):
 
 
 class DriftTest(unittest.TestCase):
+    def test_unicode_rejects_escaped_lone_surrogates_in_keys_and_values(self):
+        for raw in (br'{"\ud800":1}', br'{"\udfff":1}', br'{"x":"\ud800"}',
+                    br'{"x":[{"y":"\udc00"}]}', br'{"x":"\ud800x"}',
+                    br'{"x":"\udc00\ud800"}'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(Invalid, "invalid Unicode scalar"):
+                parse(raw)
+
+    def test_valid_supplementary_unicode_and_escaped_equivalence(self):
+        actual = '{"😀":"𐐷"}'.encode("utf-8")
+        escaped = br'{"\ud83d\ude00":"\ud801\udc37"}'
+        self.assertEqual(parse(actual), parse(escaped))
+        self.assertFalse(any(report(actual, escaped)["counts"].values()))
+        duplicate = '{"😀":1,"\\ud83d\\ude00":2}'.encode("utf-8")
+        with self.assertRaisesRegex(Invalid, "duplicate key"):
+            parse(duplicate)
+
+    def test_structure_profile_inventory_and_impact_conservation(self):
+        a = b'{"a":[1,{"x":null},true],"b":"FIXTURE_VALUE","c":{}}'
+        b = b'{"a":[false],"b":{"z":[]}}'
+        r = report(a, b, include_profile=True, counts_only=True, structure_impact=True)
+        self.assertEqual(r["structure_profile"], {
+            "before": {"total_nodes":8, "max_depth":3, "object_members":4, "array_items":3,
+                       "by_type":{"object":3,"array":1,"string":1,"number":1,"boolean":1,"null":1}},
+            "after": {"total_nodes":5, "max_depth":2, "object_members":3, "array_items":1,
+                      "by_type":{"object":2,"array":2,"string":0,"number":0,"boolean":1,"null":0}},
+        })
+        for profile in r["structure_profile"].values():
+            self.assertEqual(profile["total_nodes"], sum(profile["by_type"].values()))
+            self.assertEqual(profile["total_nodes"] - 1, profile["object_members"] + profile["array_items"])
+        delta = r["structure_profile"]["after"]["total_nodes"] - r["structure_profile"]["before"]["total_nodes"]
+        self.assertEqual(delta, r["structure_impact"]["after_nodes"] - r["structure_impact"]["before_nodes"])
+        self.assertNotIn("FIXTURE_VALUE", str(r))
+        self.assertNotIn("structure_profile", report(a, b))
+
+    def test_structure_profile_empty_root_and_path_cap_independence(self):
+        a = b'{}'
+        b = b'{"FIXTURE_KEY":[0,1],"OTHER_FIXTURE":null}'
+        r = report(a, b, include_profile=True, path_limit=1)
+        self.assertEqual(r["omitted_changes"], 1)
+        self.assertEqual(r["structure_profile"]["before"], {
+            "total_nodes":1, "max_depth":0, "object_members":0, "array_items":0,
+            "by_type": {"object":1,"array":0,"string":0,"number":0,"boolean":0,"null":0}})
+        self.assertEqual(r["structure_profile"],
+                         report(a, b, include_profile=True, counts_only=True)["structure_profile"])
+
+    def test_gate_added_only_does_not_hide_drift(self):
+        a,b = b'{"record":{}}', b'{"record":{"field":"FIXTURE"}}'
+        r = report(a,b,counts_only=True,gate="removals-or-type-changes")
+        self.assertEqual(r["counts"]["added"],1)
+        self.assertEqual(r["gate"],{"mode":"removals-or-type-changes","triggered":False,"triggered_boundaries":0})
+        self.assertEqual(report(a,b,gate="any")["gate"]["triggered_boundaries"],1)
+        self.assertNotIn("gate", report(a,b))
+        with self.assertRaises(ValueError):
+            report(a,b,gate="unknown")
+
+    def test_gate_removal_type_and_positional_array_still_trigger(self):
+        r = report(b'{"a":[1,true],"x":{}}',b'{"a":[false],"z":null}',
+                   gate="removals-or-type-changes",path_limit=1)
+        self.assertEqual(r["counts"],{"added":1,"removed":2,"type_changed":1})
+        self.assertEqual(r["gate"]["triggered_boundaries"],3)
+        self.assertTrue(r["gate"]["triggered"])
+        self.assertEqual(r["omitted_changes"],3)
+        self.assertFalse(report(b'{"a":1}',b'{"a":2}',gate="removals-or-type-changes")["gate"]["triggered"])
+
+    def test_cli_gate_and_profile_subprocess_exit_and_privacy(self):
+        script = Path(__file__).resolve().with_name("json_config_drift.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            left,right = root/"left.json",root/"right.json"
+            left.write_bytes(b'{}')
+            right.write_bytes(b'{"FIXTURE_KEY":"FIXTURE_VALUE"}')
+            def run(*flags):
+                return subprocess.run([sys.executable,str(script),str(left),str(right),*flags],
+                                      capture_output=True,text=True,check=False)
+            standard = run("--json")
+            self.assertEqual(standard.returncode,1,standard.stderr)
+            self.assertNotIn("gate",json.loads(standard.stdout))
+            gated = run("--gate","removals-or-type-changes","--structure-profile","--structure-impact","--json")
+            self.assertEqual(gated.returncode,0,gated.stderr)
+            r=json.loads(gated.stdout)
+            self.assertEqual(r["counts"]["added"],1)
+            self.assertFalse(r["gate"]["triggered"])
+            self.assertEqual(r["structure_profile"]["after"]["by_type"]["string"],1)
+            self.assertNotIn("FIXTURE",gated.stdout)
+            text = run("--gate","removals-or-type-changes","--structure-profile")
+            self.assertEqual(text.returncode,0,text.stderr)
+            self.assertIn("triggered=false",text.stdout)
+            self.assertIn("structure_profile_after_total_nodes=2",text.stdout)
+            self.assertNotIn("FIXTURE",text.stdout)
+            left.write_bytes(b'{"x":true}')
+            removed = run("--gate","removals-or-type-changes","--json")
+            self.assertEqual(removed.returncode,1,removed.stderr)
+            self.assertTrue(json.loads(removed.stdout)["gate"]["triggered"])
+            right.write_bytes(br'{"key":"\ud800"}')
+            invalid = run("--gate","removals-or-type-changes","--json","--structure-profile")
+            self.assertEqual(invalid.returncode,2)
+            self.assertEqual(invalid.stdout,"")
+            self.assertEqual(invalid.stderr,"Invalid candidate: invalid Unicode scalar\n")
+
+    def test_gate_usage_invalid_does_not_read_or_echo_arguments(self):
+        out,err = io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch("json_config_drift.read") as reader:
+            with self.assertRaises(SystemExit) as ex:
+                main(["--gate","FIXTURE_CANARY","left","right"])
+        self.assertEqual(ex.exception.code,2)
+        reader.assert_not_called()
+        self.assertEqual(out.getvalue(),"")
+        self.assertNotIn("CANARY",err.getvalue())
+
     def test_scalar_values_and_key_order_ignored(self):
         self.assertFalse(any(report(b'{"b":"x","a":1}', b'{"a":2.0,"b":"y"}')["counts"].values()))
 
